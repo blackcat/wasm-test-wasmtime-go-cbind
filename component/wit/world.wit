@@ -1,0 +1,23 @@
+package demo:tables;
+
+interface api {
+  /// Mock of pframes-rs `table` resource. Only string-typed args.
+  resource table {
+    /// Build a table from a JSON spec. Spec example:
+    ///   {"columns":[{"name":"a","type":"i32"},{"name":"b","type":"f64"}]}
+    from-json: static func(spec-json: string) -> result<table, string>;
+
+    /// Find a column. Selector example: {"name":"a"}.
+    /// Returns JSON like {"index":0,"name":"a","type":"i32"}.
+    find-column: func(selector-json: string) -> result<string, string>;
+
+    /// Always panics with the given message. Return type is nominal —
+    /// the call never returns normally; the guest traps and the host
+    /// observes a wasmtime call error.
+    always-panic: static func(message: string) -> string;
+  }
+}
+
+world demo {
+  export api;
+}
