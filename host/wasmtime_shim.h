@@ -11,6 +11,8 @@
 
 #include <wasmtime/component/func.h>
 #include <wasmtime/component/instance.h>
+#include <wasmtime/component/types/component.h>
+#include <wasmtime/component/types/instance.h>
 #include <wasmtime/component/val.h>
 
 // Allocate `count` zero-initialized vals (kind = BOOL, payload = 0).
@@ -55,5 +57,16 @@ shim_val_resource(const wasmtime_component_val_t *val);
 // so val_delete won't release the resource.
 wasmtime_component_resource_any_t *
 shim_val_take_resource(wasmtime_component_val_t *val);
+
+// ---- Component type introspection ----
+//
+// Cgo can't reach into a C union, so we expose typed accessors for the
+// kind+payload pair returned by wasmtime_component_type_*_export_nth.
+
+uint8_t shim_item_kind(const wasmtime_component_item_t *item);
+
+// Valid only when shim_item_kind(item) == WASMTIME_COMPONENT_ITEM_COMPONENT_INSTANCE.
+wasmtime_component_instance_type_t *
+shim_item_instance(const wasmtime_component_item_t *item);
 
 #endif // WASMTIME_SHIM_H

@@ -25,20 +25,21 @@ data.
 ## Layout
 
 ```
-component/                       # Rust WASI p2 component + its Tengo bindings
+component/                       # Rust WASI p2 component (ships only the .wasm)
   wit/world.wit                  # interface definition (resource + 3 methods)
   src/lib.rs                     # mock table impl (serde_json)
   Cargo.toml
-  .cargo/config.toml             # pins target = wasm32-unknown-unknown
-  tengo/                         # ships with the Rust release (tight coupling)
-    tables.tengo                 # nice Tengo wrapper for demo:tables/api
-    demo.tengo                   # example consumer
+  .cargo/config.toml             # pins target = wasm32-wasip2
+  tengo/
+    demo.tengo                   # example consumer — uses runtime introspection;
+                                 # NOT shipped with the Rust release (lives here
+                                 # purely as a runnable example)
 host/                            # Go host (cgo against wasmtime C API)
   main.go                        # CLI: direct vs Tengo mode dispatch
   direct.go                      # Go-driven demo (hardcodes the API)
-  tengo.go                       # Tengo runtime + generic `wasi` builtin
-  wasmtime.go                    # cgo + Component / Resource / Value API
-  wasmtime_shim.{h,c}            # tiny C shim around wasmtime_component_val_t
+  tengo.go                       # Tengo runtime + `wasi` builtin + auto-discovery
+  wasmtime.go                    # cgo + Component / Resource / Value / Schema
+  wasmtime_shim.{h,c}            # C shim: val union + component-type union access
   go.mod, go.sum
   third_party/
     wasmtime-c-api/              # downloaded by `make wasmtime` (.gitignored)
@@ -48,53 +49,90 @@ table_component.component.wasm   # build output (.gitignored)
 
 ## Coupling, by design
 
-Three moving parts that release on different cadences:
+Three moving parts that release on different cadences. The Go host
+introspects the loaded component via wasmtime's component-type API rather
+than reading `world.wit`, for three reasons:
 
-| part        | release cadence | coupling                                 |
-|-------------|-----------------|------------------------------------------|
-| Rust component | weekly       | tight with Tengo (ship together)         |
-| Tengo bindings | weekly       | tight with Rust (ship together)          |
-| Go host        | rarely       | loose: only knows generic WIT primitives |
+1. **The `.wasm` is the source of truth, not the `.wit` file.**
+   `world.wit` is a build-time input to the Rust component. After
+   `wasm-tools component new` runs, the canonical type info is encoded
+   into a `component-type:*` custom section inside the `.wasm` itself —
+   exactly what `wasmtime_component_type_export_nth` reads. If anyone
+   hand-edits `world.wit` without rebuilding, or rebuilds without updating
+   it, the `.wasm` wins. Introspecting the compiled artifact gives the
+   truth a script will actually be calling.
 
-The Go host (`host/`) is intentionally **component-agnostic**. It knows how to
-load a WASI p2 component and call functions whose args/results are restricted
-to `string` and resource handles, but it has no built-in knowledge of
-`demo:tables/api`, `from-json`, or anything else specific. The whole
-"interesting API" lives in `component/tengo/tables.tengo`, which is shipped
-with the Rust component and pinned to the same release. So when the Rust WIT
-adds a method, you bump `tables.tengo` in the same PR — and the Go host
-never has to be rebuilt.
+2. We could embed the source `.wit` redundantly, but **the type info is
+   already in the `.wasm`**, so reading from there is more direct (and is
+   what `wasm-tools component wit` itself does to reconstruct the surface
+   text).
 
-The flip side: anything that *can* be derived from the WIT shape alone (string
-in, string out, optional `result<>` lifting, opaque resource passthrough)
-belongs in the Go host. Anything semantic (the names, the JSON shapes, the
-fact that a `table` exists) belongs on the Tengo+Rust side.
+3. **No WIT parser in Go, and we don't need one.** wasmtime has already
+   parsed the binary type encoding when it loads the component; the C API
+   hands us a normalized type tree. Pulling in a Go-side WIT parser
+   (or shelling out to `wasm-tools`) would add a build-time dep without
+   giving us anything more accurate. WIT's text format is just surface
+   syntax — semantically identical `.wit` files can lex differently but
+   compile to identical types, so working at the type-tree level avoids
+   surface-level noise.
 
-## Why `wasm32-unknown-unknown` instead of `wasm32-wasip2`
+The upshot is that none of the three parts ships a hand-written file that
+mirrors another's WIT:
 
-We want the Go host to do as little WASI plumbing as possible. Building the
-guest as `wasm32-unknown-unknown` and wrapping the resulting core module with
-`wasm-tools component new` produces a component with **zero external imports** —
-verified via `wasm-tools print`. That means the host only needs to:
+| part        | release cadence | coupling                                              |
+|-------------|-----------------|-------------------------------------------------------|
+| Rust component | weekly       | self-contained (.wasm only)                           |
+| Tengo runtime  | weekly | only knows generic WIT primitives + introspection |
+| Go host        | rarely       | only knows generic WIT primitives + introspection     |
 
-  * compile + instantiate the component,
-  * marshal `string` and resource handles in/out of `wasmtime_component_val_t`.
+The Go host (`host/`) is **component-agnostic**: it knows how to load a WASI
+p2 component, walk its WIT shape via wasmtime's component-type API, and call
+functions whose args/results are restricted to `string` and resource handles.
+It has zero built-in knowledge of `demo:tables/api`, `from-json`, or any
+component-specific name.
 
-Switching the guest to `wasm32-wasip2` would require either calling
-`wasmtime_component_linker_add_wasip2` (already exposed in v41 of the C API)
-or stubbing each of the WASI p2 interfaces by hand. The shim has hooks for
-either; for this PoC the no-import path is the cleanest demonstration that
-"WASI p2 component → Go via wasmtime C bindings" works without any p2 host
-implementation in Go.
+The Tengo side is **also** component-agnostic. There's no hand-written
+`tables.tengo` mirror file — the host walks the loaded component's WIT and
+synthesizes a `c.exports` Tengo map at load time, so any WIT change in the
+Rust component is picked up by re-running the script with the new `.wasm`,
+no Tengo edit needed.
+
+What's left to know on the script side is just the WIT vocabulary itself
+(interface name, resource name, method names) — which is the necessary
+contract you'd have to know anyway to talk to the component.
+
+## Targeting `wasm32-wasip2`
+
+The Rust component is built against `wasm32-wasip2`, which emits a real
+component (not a core module needing `wasm-tools component new` to be wrapped
+afterwards). The trade-off is that the Rust stdlib pulls in some WASI imports
+even when the guest code itself doesn't use them — `wasi:cli/{stdin,stdout,
+stderr,environment,exit,terminal-*}` and `wasi:io/{poll,error,streams}`.
+
+The host satisfies all of those in two lines:
+
+```c
+wasmtime_component_linker_add_wasip2(linker);                 // wire the imports
+wasmtime_context_set_wasi(ctx, inherited_stdio_config);       // give them a home
+```
+
+Both calls live in `host/wasmtime.go::LoadComponent`. `add_wasip2` was
+introduced in wasmtime v41's C API; before that you'd have to either stub
+each interface by hand or pin the guest to a target with no WASI imports
+(e.g. `wasm32-unknown-unknown` + a manual component wrap). The shim is
+type-tree-driven, so neither approach changes anything about how exports
+are discovered or called — the WASI bit is purely about satisfying the
+import side of the linker.
 
 ## Prerequisites
 
-- Rust toolchain with the `wasm32-unknown-unknown` target
-  (`rustup target add wasm32-unknown-unknown`)
-- [`wasm-tools`](https://github.com/bytecodealliance/wasm-tools)
-  (`cargo install wasm-tools`)
+- Rust toolchain with the `wasm32-wasip2` target
+  (`rustup target add wasm32-wasip2`)
 - Go 1.24+ with cgo (`xcode-select --install` on macOS for the toolchain)
 - `make`, `curl`, `tar`
+- Optional, for inspecting the build:
+  [`wasm-tools`](https://github.com/bytecodealliance/wasm-tools) — useful
+  for `wasm-tools component wit <file>` and `wasm-tools print`.
 
 ## Build & run
 
@@ -116,6 +154,10 @@ Sample output (`make run`):
 >> find-column({"name":"missing"})
    err: column 'missing' not found
 >> always-panic("everything is on fire")
+
+thread '<unnamed>' (1) panicked at src/lib.rs:62:9:
+everything is on fire
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
    trap: call: error while executing at wasm backtrace:
     0:   0xc6b9 - <unknown>!<wasm function 167>
     ...
@@ -136,6 +178,12 @@ drop: wasm trap: cannot enter component instance
 which becomes the wasm `unreachable` instruction — i.e. a trap. On the host
 side that surfaces as a non-NULL `wasmtime_error_t*` from
 `wasmtime_component_func_call`, which we wrap into a Go error.
+
+The panic *message* (`thread '<unnamed>' panicked at …`) gets printed to
+the host's stderr because the host wires `wasi_config_inherit_stderr`
+when setting up the WASI context. With a different routing (capture to a
+buffer, drop, …) the wasm trap behaviour is the same; only the side
+channel changes.
 
 Two consequences worth noting:
 
@@ -189,60 +237,75 @@ The host registers a single builtin module, `wasi`, exposing one function:
 
 ```tengo
 wasi := import("wasi")
-c := wasi.load("./table_component.component.wasm")  // -> wasi-component | error
+c    := wasi.load("./table_component.component.wasm")  // -> wasi-component | error
 ```
 
-A `wasi-component` value supports two methods:
+A `wasi-component` value supports:
 
 ```tengo
-result := c.call(iface, name, args...)   // args: string | wasi-resource
+c.exports                            // auto-built map of the component's WIT
+c.call(iface, name, args...)         // raw escape hatch (same plumbing)
 c.close()
 ```
 
-`call` uses the same `Component.Call` plumbing as the Go-direct demo
-(`host/wasmtime.go`):
+### Auto-discovery (`c.exports`)
 
-  * `Ok` branches of `result<X, string>` are unwrapped to `X`.
-  * `Err` branches and traps come back as a Tengo `*Error` value, so scripts
-    handle them via `is_error(...)` / `err.value`.
-  * Resource handles are opaque `wasi-resource` Tengo values that you can
-    pass straight back into another `call` invocation.
+When you index `c.exports`, the host walks the component's type tree via
+`wasmtime_component_type_export_nth` + `wasmtime_component_instance_type_export_nth`
+and builds a nested map:
 
-Anything beyond that — names, argument shapes, "what's a table?" — lives in
-`component/tengo/tables.tengo`, which the Rust release ships alongside its
-`.wasm`. That file is the only place that knows about `demo:tables/api`,
-`[static]table.from-json`, and so on:
-
-```tengo
-// component/tengo/tables.tengo (excerpt)
-load := func(path) {
-    c := wasi.load(path)
-    if is_error(c) { return c }
-    return {
-        from_json:    func(spec)        { return c.call(iface, "[static]table.from-json", spec) },
-        find_column:  func(table, sel)  { return c.call(iface, "[method]table.find-column", table, sel) },
-        always_panic: func(message)     { return c.call(iface, "[static]table.always-panic", message) },
-        close:        func()            { c.close() }
-    }
-}
+```
+c.exports
+└── "demo:tables/api"            ← interface (canonical name; bracket access)
+    └── table                     ← resource
+        ├── from_json             ← [static]table.from-json
+        ├── find_column           ← [method]table.find-column
+        └── always_panic          ← [static]table.always-panic
 ```
 
-Consumer scripts then look like:
+Names are friendlied (kebab-case → snake_case) so dot access works on
+identifier-like names; the canonical interface name (`demo:tables/api`,
+contains `:` and `/`) still requires bracket access.
+
+Each leaf is a Tengo callable that forwards its args (string or
+`wasi-resource`) straight through to `Component.Call(iface, full_export_name, args)`.
+Result lifting matches the Go-direct path:
+
+  * `Ok` of `result<X, string>` unwraps to X.
+  * `Err` and traps come back as Tengo `*Error`, so scripts use
+    `is_error(...)` / `err.value`.
+  * Resource handles round-trip as opaque `wasi-resource` values.
+
+### Sample script
+
+`component/tengo/demo.tengo` (full file in the repo):
 
 ```tengo
-fmt    := import("fmt")
-tables := import("tables")
+fmt  := import("fmt")
+wasi := import("wasi")
 
-api   := tables.load(component_path)   // injected by host
-table := api.from_json(`{"columns":[...]}`)
-col   := api.find_column(table, `{"name":"sample_id"}`)
+c   := wasi.load(component_path)        // host injects this global
+api := c.exports["demo:tables/api"]
+
+table := api.table.from_json(`{"columns":[{"name":"a","type":"i32"}]}`)
+col   := api.table.find_column(table, `{"name":"a"}`)
 fmt.printf("col: %s\n", col)
 ```
 
-The host injects `component_path` as a global so scripts don't hardcode it,
-and discovers sibling `.tengo` files in the entrypoint's directory as
-importable source modules — that's how `import("tables")` resolves to
-`tables.tengo`.
+The host injects `component_path` as a global so the script doesn't hardcode
+the .wasm path. Sibling `.tengo` files in the entrypoint's directory are
+auto-registered as importable source modules — useful if you want to add
+helper modules later, but not required for this demo.
+
+### Why this is genuinely decoupled
+
+The whole Tengo side here — `wasi` builtin module, `c.exports` map,
+auto-discovery — is implemented in `host/tengo.go` and `host/wasmtime.go`.
+Nothing in the `component/` directory is required for a Tengo script to
+talk to a different WASI p2 component. Drop in any `.wasm` whose exports
+follow the canonical-ABI naming (`[static]X.foo`, `[method]X.foo`,
+`[constructor]X`) and the script will see it under `c.exports` without
+host or Tengo-side changes.
 
 ## Notes on extending past strings
 

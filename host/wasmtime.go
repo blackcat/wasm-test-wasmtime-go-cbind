@@ -15,6 +15,7 @@ package main
 
 #include <stdlib.h>
 #include <wasm.h>
+#include <wasi.h>
 #include <wasmtime.h>
 #include <wasmtime/component.h>
 
@@ -25,6 +26,7 @@ import "C"
 import (
 	"fmt"
 	"os"
+	"strings"
 	"unsafe"
 )
 
@@ -119,8 +121,36 @@ func LoadComponent(path string) (*Component, error) {
 	}
 
 	linker := C.wasmtime_component_linker_new(engine)
+
+	// Wire up the WASI p2 host implementation for any wasi:* imports the
+	// component pulls in via stdlib (stdio, env, exit, …). For components
+	// built on `wasm32-wasip2`, this is the cheapest way to satisfy them.
+	if cerr := C.wasmtime_component_linker_add_wasip2(linker); cerr != nil {
+		e := goError(cerr)
+		C.wasmtime_component_linker_delete(linker)
+		C.wasmtime_component_delete(component)
+		C.wasm_engine_delete(engine)
+		return nil, fmt.Errorf("link wasip2: %w", e)
+	}
+
 	store := C.wasmtime_store_new(engine, nil, nil)
 	ctx := C.wasmtime_store_context(store)
+
+	// Provide a runtime WASI context so the wired-up imports have somewhere
+	// to read/write. `inherit_*` makes the component's stdio share the host's.
+	wasiConfig := C.wasi_config_new()
+	C.wasi_config_inherit_stdin(wasiConfig)
+	C.wasi_config_inherit_stdout(wasiConfig)
+	C.wasi_config_inherit_stderr(wasiConfig)
+	C.wasi_config_inherit_env(wasiConfig)
+	if cerr := C.wasmtime_context_set_wasi(ctx, wasiConfig); cerr != nil {
+		e := goError(cerr)
+		C.wasmtime_store_delete(store)
+		C.wasmtime_component_linker_delete(linker)
+		C.wasmtime_component_delete(component)
+		C.wasm_engine_delete(engine)
+		return nil, fmt.Errorf("set wasi context: %w", e)
+	}
 
 	var instance C.wasmtime_component_instance_t
 	if cerr := C.wasmtime_component_linker_instantiate(linker, ctx, component, &instance); cerr != nil {
@@ -324,6 +354,130 @@ func goString(val *C.wasmtime_component_val_t) string {
 		return ""
 	}
 	return C.GoStringN(data, C.int(size))
+}
+
+// ComponentSchema is the auto-discovered shape of a component's exports.
+// Built from wasmtime's component-type API — no hand-written WIT mirror needed.
+type ComponentSchema struct {
+	Interfaces map[string]*InterfaceSchema // by canonical export name (e.g. "demo:tables/api")
+	Funcs      map[string]string           // standalone funcs at component root: friendly name -> export name
+}
+
+// InterfaceSchema is the auto-discovered shape of a single interface export.
+type InterfaceSchema struct {
+	Resources map[string]*ResourceSchema // by simple name (e.g. "table")
+	Funcs     map[string]string          // standalone funcs in the interface: friendly name -> export name
+}
+
+// ResourceSchema groups all funcs (constructor, statics, methods) attached
+// to a resource. Friendly name -> full export name within the interface.
+type ResourceSchema struct {
+	Funcs map[string]string
+}
+
+// Schema walks the component's type tree and returns a description of its
+// exports. Used to drive runtime-discovered bindings (see tengo.go).
+func (c *Component) Schema() *ComponentSchema {
+	ty := C.wasmtime_component_type(c.component)
+	defer C.wasmtime_component_type_delete(ty)
+
+	schema := &ComponentSchema{
+		Interfaces: map[string]*InterfaceSchema{},
+		Funcs:      map[string]string{},
+	}
+
+	count := C.wasmtime_component_type_export_count(ty, c.engine)
+	for i := C.size_t(0); i < count; i++ {
+		var nameC *C.char
+		var nameLen C.size_t
+		var item C.wasmtime_component_item_t
+		if !bool(C.wasmtime_component_type_export_nth(ty, c.engine, i, &nameC, &nameLen, &item)) {
+			continue
+		}
+		name := C.GoStringN(nameC, C.int(nameLen))
+
+		switch C.shim_item_kind(&item) {
+		case C.WASMTIME_COMPONENT_ITEM_COMPONENT_INSTANCE:
+			schema.Interfaces[name] = walkInstance(C.shim_item_instance(&item), c.engine)
+		case C.WASMTIME_COMPONENT_ITEM_COMPONENT_FUNC:
+			schema.Funcs[friendlyName(name)] = name
+		}
+
+		C.wasmtime_component_item_delete(&item)
+	}
+	return schema
+}
+
+func walkInstance(inst *C.wasmtime_component_instance_type_t, engine *C.wasm_engine_t) *InterfaceSchema {
+	is := &InterfaceSchema{
+		Resources: map[string]*ResourceSchema{},
+		Funcs:     map[string]string{},
+	}
+
+	count := C.wasmtime_component_instance_type_export_count(inst, engine)
+	for i := C.size_t(0); i < count; i++ {
+		var nameC *C.char
+		var nameLen C.size_t
+		var item C.wasmtime_component_item_t
+		if !bool(C.wasmtime_component_instance_type_export_nth(inst, engine, i, &nameC, &nameLen, &item)) {
+			continue
+		}
+		name := C.GoStringN(nameC, C.int(nameLen))
+		kind := C.shim_item_kind(&item)
+		C.wasmtime_component_item_delete(&item)
+
+		switch kind {
+		case C.WASMTIME_COMPONENT_ITEM_COMPONENT_FUNC:
+			res, member := parseResourceMember(name)
+			if res != "" {
+				if _, ok := is.Resources[res]; !ok {
+					is.Resources[res] = &ResourceSchema{Funcs: map[string]string{}}
+				}
+				is.Resources[res].Funcs[friendlyName(member)] = name
+			} else {
+				is.Funcs[friendlyName(name)] = name
+			}
+		case C.WASMTIME_COMPONENT_ITEM_RESOURCE:
+			if _, ok := is.Resources[name]; !ok {
+				is.Resources[name] = &ResourceSchema{Funcs: map[string]string{}}
+			}
+		}
+	}
+	return is
+}
+
+// parseResourceMember decodes the canonical-ABI prefixes:
+//
+//	"[static]X.foo"      -> ("X", "foo")
+//	"[method]X.foo"      -> ("X", "foo")
+//	"[constructor]X"     -> ("X", "new")
+//	"foo"                -> ("",  "foo")
+//
+// Returning "" for resource means the export is a standalone function.
+func parseResourceMember(name string) (resource, member string) {
+	if !strings.HasPrefix(name, "[") {
+		return "", name
+	}
+	end := strings.Index(name, "]")
+	if end <= 0 {
+		return "", name
+	}
+	tag := name[1:end]
+	rest := name[end+1:]
+	if dot := strings.Index(rest, "."); dot >= 0 {
+		return rest[:dot], rest[dot+1:]
+	}
+	switch tag {
+	case "constructor":
+		return rest, "new"
+	default:
+		// e.g. [resource-drop]X — internal infrastructure, treat as standalone-on-resource
+		return rest, tag
+	}
+}
+
+func friendlyName(s string) string {
+	return strings.ReplaceAll(s, "-", "_")
 }
 
 func goError(err *C.wasmtime_error_t) error {

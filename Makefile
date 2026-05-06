@@ -19,7 +19,10 @@ endif
 WASMTIME_URL := https://github.com/bytecodealliance/wasmtime/releases/download/$(WASMTIME_VERSION)/$(WASMTIME_ARCHIVE)
 WASMTIME_DIR := host/third_party/wasmtime-c-api
 COMPONENT_OUT := table_component.component.wasm
-MODULE_OUT := component/target/wasm32-unknown-unknown/release/table_component.wasm
+# wasm32-wasip2 emits a component directly (no `wasm-tools component new` step
+# required). The output is plain `.wasm` but it carries component-model
+# encoding — see `wasm-tools component wit` to inspect.
+MODULE_OUT := component/target/wasm32-wasip2/release/table_component.wasm
 
 TENGO_ENTRY := component/tengo/demo.tengo
 
@@ -38,7 +41,7 @@ tengo: all
 component: $(COMPONENT_OUT)
 
 $(COMPONENT_OUT): $(MODULE_OUT)
-	wasm-tools component new $< -o $@
+	cp $< $@
 
 $(MODULE_OUT): component/src/lib.rs component/Cargo.toml component/wit/world.wit
 	cd component && cargo build --release

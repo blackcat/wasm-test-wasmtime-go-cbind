@@ -76,3 +76,12 @@ shim_val_take_resource(wasmtime_component_val_t *val) {
   val->kind = WASMTIME_COMPONENT_BOOL;
   return r;
 }
+
+uint8_t shim_item_kind(const wasmtime_component_item_t *item) {
+  return item->kind;
+}
+
+wasmtime_component_instance_type_t *
+shim_item_instance(const wasmtime_component_item_t *item) {
+  return item->of.component_instance;
+}

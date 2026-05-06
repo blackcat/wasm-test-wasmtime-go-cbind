@@ -109,7 +109,64 @@ func tengoLoadComponent(args ...tengo.Object) (tengo.Object, error) {
 //	component.close()
 type tengoComponent struct {
 	tengo.ObjectImpl
-	c *Component
+	c       *Component
+	exports *tengo.Map // lazily built from c.Schema()
+}
+
+// buildExportsMap turns a ComponentSchema into a nested Tengo map:
+//
+//	{ "<iface>": { "<resource>": { "<method>": <callable> } } }
+//
+// where each callable forwards its (string|wasi-resource) args straight
+// through to Component.Call(iface, <full export name>, args). The Go host
+// stays component-agnostic; the script does too — the structure mirrors
+// whatever WIT the loaded component declares.
+func buildExportsMap(c *Component) *tengo.Map {
+	schema := c.Schema()
+	root := &tengo.Map{Value: map[string]tengo.Object{}}
+
+	for ifaceName, iface := range schema.Interfaces {
+		ifaceMap := &tengo.Map{Value: map[string]tengo.Object{}}
+
+		for resName, res := range iface.Resources {
+			resMap := &tengo.Map{Value: map[string]tengo.Object{}}
+			for friendly, exportName := range res.Funcs {
+				resMap.Value[friendly] = makeCallable(c, ifaceName, exportName)
+			}
+			ifaceMap.Value[resName] = resMap
+		}
+		for friendly, exportName := range iface.Funcs {
+			ifaceMap.Value[friendly] = makeCallable(c, ifaceName, exportName)
+		}
+
+		root.Value[ifaceName] = ifaceMap
+	}
+	for friendly, exportName := range schema.Funcs {
+		root.Value[friendly] = makeCallable(c, "", exportName)
+	}
+
+	return root
+}
+
+func makeCallable(c *Component, iface, exportName string) tengo.Object {
+	return &tengo.UserFunction{
+		Name: exportName,
+		Value: func(args ...tengo.Object) (tengo.Object, error) {
+			callArgs := make([]Value, 0, len(args))
+			for i, a := range args {
+				v, err := tengoToValue(a)
+				if err != nil {
+					return nil, fmt.Errorf("%s arg %d: %w", exportName, i, err)
+				}
+				callArgs = append(callArgs, v)
+			}
+			result, err := c.Call(iface, exportName, callArgs)
+			if err != nil {
+				return tengoErr(err), nil
+			}
+			return valueToTengo(result), nil
+		},
+	}
 }
 
 func (t *tengoComponent) TypeName() string { return "wasi-component" }
@@ -121,7 +178,13 @@ func (t *tengoComponent) IndexGet(index tengo.Object) (tengo.Object, error) {
 		return nil, tengo.ErrInvalidIndexType
 	}
 	switch name.Value {
+	case "exports":
+		if t.exports == nil {
+			t.exports = buildExportsMap(t.c)
+		}
+		return t.exports, nil
 	case "call":
+		// Escape hatch for scripts that want to bypass the schema.
 		return &tengo.UserFunction{Name: "call", Value: t.callBuiltin}, nil
 	case "close":
 		return &tengo.UserFunction{Name: "close", Value: t.closeBuiltin}, nil
