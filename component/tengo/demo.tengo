@@ -1,0 +1,69 @@
+// Tengo demo: same scenario as the Go-direct demo, but driven from a
+// script. The Go host injects `component_path` as a global before running.
+
+fmt    := import("fmt")
+tables := import("tables")
+
+// Tengo's default rendering of *Error wraps the inner string in quotes.
+// Pull the raw message out for cleaner output.
+errmsg := func(e) { return e.value }
+
+main := func() {
+	api := tables.load(component_path)
+	if is_error(api) {
+		fmt.printf("load failed: %s\n", errmsg(api))
+		return
+	}
+
+	// 1. Build a table.
+	spec := `{"columns":[` +
+		`{"name":"sample_id","type":"i32"},` +
+		`{"name":"barcode","type":"string"},` +
+		`{"name":"counts","type":"f64"}` +
+		`]}`
+	fmt.printf(">> from_json(%s)\n", spec)
+	table := api.from_json(spec)
+	if is_error(table) {
+		fmt.printf("   err: %s\n", errmsg(table))
+		return
+	}
+	fmt.println("   -> table resource handle acquired")
+
+	// 2. Look up some columns.
+	selectors := [
+		`{"name":"sample_id"}`,
+		`{"name":"counts"}`,
+		`{"name":"missing"}`
+	]
+	for sel in selectors {
+		fmt.printf(">> find_column(%s)\n", sel)
+		res := api.find_column(table, sel)
+		if is_error(res) {
+			fmt.printf("   err: %s\n", errmsg(res))
+		} else {
+			fmt.printf("   ok:  %s\n", res)
+		}
+	}
+
+	// 3. Trigger a guest panic.
+	msg := "everything is on fire"
+	fmt.printf(">> always_panic(%q)\n", msg)
+	boom := api.always_panic(msg)
+	if is_error(boom) {
+		fmt.printf("   trap: %s\n", errmsg(boom))
+	} else {
+		fmt.printf("   wat:  %s\n", boom)
+	}
+
+	// 4. Post-trap call — the instance is poisoned.
+	post_sel := `{"name":"sample_id"}`
+	fmt.printf(">> find_column(%s)  [post-trap]\n", post_sel)
+	post := api.find_column(table, post_sel)
+	if is_error(post) {
+		fmt.printf("   call error: %s\n", errmsg(post))
+	} else {
+		fmt.printf("   ok:  %s\n", post)
+	}
+}
+
+main()

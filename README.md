@@ -25,20 +25,50 @@ data.
 ## Layout
 
 ```
-component/                 # Rust WASI p2 component (cdylib + wit-bindgen)
-  wit/world.wit            # interface definition
-  src/lib.rs               # mock table impl (serde_json)
+component/                       # Rust WASI p2 component + its Tengo bindings
+  wit/world.wit                  # interface definition (resource + 3 methods)
+  src/lib.rs                     # mock table impl (serde_json)
   Cargo.toml
-  .cargo/config.toml       # pins target = wasm32-unknown-unknown
-host/                      # Go host (cgo against wasmtime C API)
-  main.go                  # demo: load + call from-json + find-column
-  wasmtime_shim.{h,c}      # tiny C shim around wasmtime_component_val_t
-  go.mod
+  .cargo/config.toml             # pins target = wasm32-unknown-unknown
+  tengo/                         # ships with the Rust release (tight coupling)
+    tables.tengo                 # nice Tengo wrapper for demo:tables/api
+    demo.tengo                   # example consumer
+host/                            # Go host (cgo against wasmtime C API)
+  main.go                        # CLI: direct vs Tengo mode dispatch
+  direct.go                      # Go-driven demo (hardcodes the API)
+  tengo.go                       # Tengo runtime + generic `wasi` builtin
+  wasmtime.go                    # cgo + Component / Resource / Value API
+  wasmtime_shim.{h,c}            # tiny C shim around wasmtime_component_val_t
+  go.mod, go.sum
   third_party/
-    wasmtime-c-api/        # downloaded by `make wasmtime` (.gitignored)
+    wasmtime-c-api/              # downloaded by `make wasmtime` (.gitignored)
 Makefile
 table_component.component.wasm   # build output (.gitignored)
 ```
+
+## Coupling, by design
+
+Three moving parts that release on different cadences:
+
+| part        | release cadence | coupling                                 |
+|-------------|-----------------|------------------------------------------|
+| Rust component | weekly       | tight with Tengo (ship together)         |
+| Tengo bindings | weekly       | tight with Rust (ship together)          |
+| Go host        | rarely       | loose: only knows generic WIT primitives |
+
+The Go host (`host/`) is intentionally **component-agnostic**. It knows how to
+load a WASI p2 component and call functions whose args/results are restricted
+to `string` and resource handles, but it has no built-in knowledge of
+`demo:tables/api`, `from-json`, or anything else specific. The whole
+"interesting API" lives in `component/tengo/tables.tengo`, which is shipped
+with the Rust component and pinned to the same release. So when the Rust WIT
+adds a method, you bump `tables.tengo` in the same PR — and the Go host
+never has to be rebuilt.
+
+The flip side: anything that *can* be derived from the WIT shape alone (string
+in, string out, optional `result<>` lifting, opaque resource passthrough)
+belongs in the Go host. Anything semantic (the names, the JSON shapes, the
+fact that a `table` exists) belongs on the Tengo+Rust side.
 
 ## Why `wasm32-unknown-unknown` instead of `wasm32-wasip2`
 
@@ -70,10 +100,11 @@ implementation in Go.
 
 ```sh
 make wasmtime    # one-time: downloads wasmtime v41 C API (~10MB) into host/third_party/
-make run         # builds component + Go host, then runs the demo
+make run         # Go-direct demo
+make tengo       # same scenario, driven from a Tengo script
 ```
 
-Sample output:
+Sample output (`make run`):
 
 ```
 >> from-json({"columns":[{"name":"sample_id","type":"i32"},{"name":"barcode","type":"string"},{"name":"counts","type":"f64"}]})
@@ -94,6 +125,9 @@ Sample output:
    call error: call: wasm trap: cannot enter component instance
 drop: wasm trap: cannot enter component instance
 ```
+
+`make tengo` produces the parallel output, prefixed with `find_column` /
+`from_json` etc. (Tengo identifier convention).
 
 ### What guest panics look like
 
@@ -148,6 +182,67 @@ typed accessors for the union slots actually used here. Everything else
 `wasmtime_component_func_post_return`,
 `wasmtime_component_resource_any_clone` / `_drop` / `_delete`)
 is called directly from Go via cgo.
+
+## The Tengo bridge
+
+The host registers a single builtin module, `wasi`, exposing one function:
+
+```tengo
+wasi := import("wasi")
+c := wasi.load("./table_component.component.wasm")  // -> wasi-component | error
+```
+
+A `wasi-component` value supports two methods:
+
+```tengo
+result := c.call(iface, name, args...)   // args: string | wasi-resource
+c.close()
+```
+
+`call` uses the same `Component.Call` plumbing as the Go-direct demo
+(`host/wasmtime.go`):
+
+  * `Ok` branches of `result<X, string>` are unwrapped to `X`.
+  * `Err` branches and traps come back as a Tengo `*Error` value, so scripts
+    handle them via `is_error(...)` / `err.value`.
+  * Resource handles are opaque `wasi-resource` Tengo values that you can
+    pass straight back into another `call` invocation.
+
+Anything beyond that — names, argument shapes, "what's a table?" — lives in
+`component/tengo/tables.tengo`, which the Rust release ships alongside its
+`.wasm`. That file is the only place that knows about `demo:tables/api`,
+`[static]table.from-json`, and so on:
+
+```tengo
+// component/tengo/tables.tengo (excerpt)
+load := func(path) {
+    c := wasi.load(path)
+    if is_error(c) { return c }
+    return {
+        from_json:    func(spec)        { return c.call(iface, "[static]table.from-json", spec) },
+        find_column:  func(table, sel)  { return c.call(iface, "[method]table.find-column", table, sel) },
+        always_panic: func(message)     { return c.call(iface, "[static]table.always-panic", message) },
+        close:        func()            { c.close() }
+    }
+}
+```
+
+Consumer scripts then look like:
+
+```tengo
+fmt    := import("fmt")
+tables := import("tables")
+
+api   := tables.load(component_path)   // injected by host
+table := api.from_json(`{"columns":[...]}`)
+col   := api.find_column(table, `{"name":"sample_id"}`)
+fmt.printf("col: %s\n", col)
+```
+
+The host injects `component_path` as a global so scripts don't hardcode it,
+and discovers sibling `.tengo` files in the entrypoint's directory as
+importable source modules — that's how `import("tables")` resolves to
+`tables.tengo`.
 
 ## Notes on extending past strings
 

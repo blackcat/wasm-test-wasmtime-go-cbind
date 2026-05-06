@@ -21,12 +21,19 @@ WASMTIME_DIR := host/third_party/wasmtime-c-api
 COMPONENT_OUT := table_component.component.wasm
 MODULE_OUT := component/target/wasm32-unknown-unknown/release/table_component.wasm
 
-.PHONY: all run clean clean-all wasmtime component host
+TENGO_ENTRY := component/tengo/demo.tengo
+
+.PHONY: all run tengo clean clean-all wasmtime component host
 
 all: $(COMPONENT_OUT) host/host
 
+# Direct Go-driven demo.
 run: all
 	./host/host $(COMPONENT_OUT)
+
+# Tengo-driven demo. Same scenario, different driver.
+tengo: all
+	./host/host -script $(TENGO_ENTRY) $(COMPONENT_OUT)
 
 component: $(COMPONENT_OUT)
 
@@ -38,11 +45,15 @@ $(MODULE_OUT): component/src/lib.rs component/Cargo.toml component/wit/world.wit
 
 host: host/host
 
-host/host: $(WASMTIME_DIR)/lib/libwasmtime.dylib host/main.go host/wasmtime_shim.c host/wasmtime_shim.h host/go.mod
+HOST_GO_SRCS := host/main.go host/direct.go host/tengo.go host/wasmtime.go \
+                host/wasmtime_shim.c host/wasmtime_shim.h \
+                host/go.mod host/go.sum
+
+host/host: $(WASMTIME_DIR)/lib/libwasmtime.dylib $(HOST_GO_SRCS)
 	cd host && go build -o host .
 
 # Linux-friendly fallback (the Makefile covers both .dylib and .so paths).
-host/host-linux: $(WASMTIME_DIR)/lib/libwasmtime.so host/main.go host/wasmtime_shim.c host/wasmtime_shim.h host/go.mod
+host/host-linux: $(WASMTIME_DIR)/lib/libwasmtime.so $(HOST_GO_SRCS)
 	cd host && go build -o host .
 
 wasmtime: $(WASMTIME_DIR)/lib/libwasmtime.dylib
