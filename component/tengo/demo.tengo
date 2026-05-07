@@ -5,6 +5,11 @@
 // (kebab-case → snake_case) so dot access works. Anything irregular
 // (e.g. an interface name like "demo:tables/api") still goes through
 // bracket access.
+//
+// Resources returned from the host are themselves indexable: a `frame`
+// returned from `api.frame.from_json(...)` exposes its instance methods
+// directly, so scripts can write `frame.find_column(sel)` instead of
+// the explicit-receiver `api.frame.find_column(frame, sel)`.
 
 fmt  := import("fmt")
 wasi := import("wasi")
@@ -24,13 +29,14 @@ main := func() {
 		return
 	}
 
-	// 1. Build a table.
+	// 1. Build a table. The static `from_json` returns a resource that
+	//    exposes its instance methods directly.
 	spec := `{"columns":[` +
 		`{"name":"sample_id","type":"i32"},` +
 		`{"name":"barcode","type":"string"},` +
 		`{"name":"counts","type":"f64"}` +
 		`]}`
-	fmt.printf(">> from_json(%s)\n", spec)
+	fmt.printf(">> api.table.from_json(%s)\n", spec)
 	table := api.table.from_json(spec)
 	if is_error(table) {
 		fmt.printf("   err: %s\n", errmsg(table))
@@ -38,15 +44,15 @@ main := func() {
 	}
 	fmt.println("   -> table resource handle acquired")
 
-	// 2. Look up some columns.
+	// 2. Look up some columns — implicit-receiver style.
 	selectors := [
 		`{"name":"sample_id"}`,
 		`{"name":"counts"}`,
 		`{"name":"missing"}`
 	]
 	for sel in selectors {
-		fmt.printf(">> find_column(%s)\n", sel)
-		res := api.table.find_column(table, sel)
+		fmt.printf(">> table.find_column(%s)\n", sel)
+		res := table.find_column(sel)
 		if is_error(res) {
 			fmt.printf("   err: %s\n", errmsg(res))
 		} else {
@@ -54,9 +60,9 @@ main := func() {
 		}
 	}
 
-	// 3. Trigger a guest panic.
+	// 3. Trigger a guest panic. always_panic is a static, called via api.
 	msg := "everything is on fire"
-	fmt.printf(">> always_panic(%q)\n", msg)
+	fmt.printf(">> api.table.always_panic(%q)\n", msg)
 	boom := api.table.always_panic(msg)
 	if is_error(boom) {
 		fmt.printf("   trap: %s\n", errmsg(boom))
@@ -66,8 +72,8 @@ main := func() {
 
 	// 4. Post-trap call — the instance is poisoned.
 	post_sel := `{"name":"sample_id"}`
-	fmt.printf(">> find_column(%s)  [post-trap]\n", post_sel)
-	post := api.table.find_column(table, post_sel)
+	fmt.printf(">> table.find_column(%s)  [post-trap]\n", post_sel)
+	post := table.find_column(post_sel)
 	if is_error(post) {
 		fmt.printf("   call error: %s\n", errmsg(post))
 	} else {

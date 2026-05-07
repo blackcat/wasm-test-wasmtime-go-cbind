@@ -117,10 +117,18 @@ type tengoComponent struct {
 //
 //	{ "<iface>": { "<resource>": { "<method>": <callable> } } }
 //
-// where each callable forwards its (string|wasi-resource) args straight
-// through to Component.Call(iface, <full export name>, args). The Go host
-// stays component-agnostic; the script does too — the structure mirrors
-// whatever WIT the loaded component declares.
+// Each leaf callable forwards its (string | wasi-resource) args through
+// Component.Call(iface, <full export name>, args).
+//
+// When a callable returns a resource, the result is wrapped as a
+// tengoResource bound to the parent resource type's instance methods,
+// so scripts can write:
+//
+//	frame := api.frame.from_json(spec)   // static -> wrapped resource
+//	cols  := frame.find_columns(query)   // method on the wrapped resource
+//
+// The Go host stays component-agnostic; the structure mirrors whatever
+// WIT the loaded component declares.
 func buildExportsMap(c *Component) *tengo.Map {
 	schema := c.Schema()
 	root := &tengo.Map{Value: map[string]tengo.Object{}}
@@ -129,26 +137,53 @@ func buildExportsMap(c *Component) *tengo.Map {
 		ifaceMap := &tengo.Map{Value: map[string]tengo.Object{}}
 
 		for resName, res := range iface.Resources {
-			resMap := &tengo.Map{Value: map[string]tengo.Object{}}
+			// Split funcs by canonical-ABI prefix. Methods take the resource
+			// as an implicit first arg when called on a wrapped resource;
+			// statics + constructors don't.
+			instanceMethods := map[string]string{}
+			statics := map[string]string{}
 			for friendly, exportName := range res.Funcs {
-				resMap.Value[friendly] = makeCallable(c, ifaceName, exportName)
+				if strings.HasPrefix(exportName, "[method]") {
+					instanceMethods[friendly] = exportName
+				} else {
+					statics[friendly] = exportName
+				}
+			}
+
+			resMap := &tengo.Map{Value: map[string]tengo.Object{}}
+			// Statics on api.X — when the result is a resource, wrap it with
+			// instance methods (constructor convention).
+			for friendly, exportName := range statics {
+				resMap.Value[friendly] = makeCallable(c, ifaceName, exportName, instanceMethods)
+			}
+			// Instance methods on api.X — explicit-receiver style stays
+			// available for chaining via api: `api.frame.find_columns(frame, q)`.
+			// Returned resources also get wrapped with the same resource's
+			// methods (assumes instance methods on X return X-typed resources;
+			// common pattern, refined later via runtime resource-type query).
+			for friendly, exportName := range instanceMethods {
+				resMap.Value[friendly] = makeCallable(c, ifaceName, exportName, instanceMethods)
 			}
 			ifaceMap.Value[resName] = resMap
 		}
 		for friendly, exportName := range iface.Funcs {
-			ifaceMap.Value[friendly] = makeCallable(c, ifaceName, exportName)
+			ifaceMap.Value[friendly] = makeCallable(c, ifaceName, exportName, nil)
 		}
 
 		root.Value[ifaceName] = ifaceMap
 	}
 	for friendly, exportName := range schema.Funcs {
-		root.Value[friendly] = makeCallable(c, "", exportName)
+		root.Value[friendly] = makeCallable(c, "", exportName, nil)
 	}
 
 	return root
 }
 
-func makeCallable(c *Component, iface, exportName string) tengo.Object {
+// makeCallable builds the Tengo UserFunction for a single export.
+// `wrapMethods`, if non-nil, supplies the instance-method map to attach
+// to a returned resource — the wrapped resource's IndexGet then exposes
+// each method with the receiver pre-bound.
+func makeCallable(c *Component, iface, exportName string, wrapMethods map[string]string) tengo.Object {
 	return &tengo.UserFunction{
 		Name: exportName,
 		Value: func(args ...tengo.Object) (tengo.Object, error) {
@@ -163,6 +198,14 @@ func makeCallable(c *Component, iface, exportName string) tengo.Object {
 			result, err := c.Call(iface, exportName, callArgs)
 			if err != nil {
 				return tengoErr(err), nil
+			}
+			if result.IsResource() && wrapMethods != nil {
+				return &tengoResource{
+					r:         result.Resource(),
+					component: c,
+					iface:     iface,
+					methods:   wrapMethods,
+				}, nil
 			}
 			return valueToTengo(result), nil
 		},
@@ -230,15 +273,67 @@ func (t *tengoComponent) closeBuiltin(_ ...tengo.Object) (tengo.Object, error) {
 	return tengo.UndefinedValue, nil
 }
 
-// tengoResource wraps a *Resource as an opaque Tengo value. Tengo scripts
-// pass it around but cannot inspect its contents.
+// tengoResource wraps a *Resource as a Tengo value that can also be
+// indexed by method name. When `methods` is non-nil, indexing returns a
+// pre-bound callable that dispatches to Component.Call with the resource
+// pre-pended as the first arg — letting scripts write
+// `frame.find_columns(query)` instead of
+// `api.frame.find_columns(frame, query)`.
 type tengoResource struct {
 	tengo.ObjectImpl
-	r *Resource
+	r         *Resource
+	component *Component        // nil for resources without method binding
+	iface     string            // interface name the methods live in
+	methods   map[string]string // friendly name -> full export name; nil = opaque
 }
 
 func (t *tengoResource) TypeName() string { return "wasi-resource" }
 func (t *tengoResource) String() string   { return "<wasi-resource>" }
+
+func (t *tengoResource) IndexGet(index tengo.Object) (tengo.Object, error) {
+	name, ok := index.(*tengo.String)
+	if !ok {
+		return nil, tengo.ErrInvalidIndexType
+	}
+	if t.methods == nil {
+		return tengo.UndefinedValue, nil
+	}
+	exportName, found := t.methods[name.Value]
+	if !found {
+		return tengo.UndefinedValue, nil
+	}
+	component := t.component
+	iface := t.iface
+	methodMap := t.methods
+	receiver := t.r
+	return &tengo.UserFunction{
+		Name: exportName,
+		Value: func(args ...tengo.Object) (tengo.Object, error) {
+			callArgs := make([]Value, 0, len(args)+1)
+			callArgs = append(callArgs, ResourceValue(receiver))
+			for i, a := range args {
+				v, err := tengoToValue(a)
+				if err != nil {
+					return nil, fmt.Errorf("%s arg %d: %w", exportName, i+1, err)
+				}
+				callArgs = append(callArgs, v)
+			}
+			result, err := component.Call(iface, exportName, callArgs)
+			if err != nil {
+				return tengoErr(err), nil
+			}
+			if result.IsResource() {
+				return &tengoResource{
+					r:         result.Resource(),
+					component: component,
+					iface:     iface,
+					methods:   methodMap,
+				}, nil
+			}
+			return valueToTengo(result), nil
+		},
+	}, nil
+}
 
 func tengoToValue(o tengo.Object) (Value, error) {
 	switch v := o.(type) {
