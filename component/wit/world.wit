@@ -15,6 +15,36 @@ interface api {
     /// the call never returns normally; the guest traps and the host
     /// observes a wasmtime call error.
     always-panic: static func(message: string) -> string;
+
+    /// Allocate and write `bytes` of heap memory. Returns a short ack
+    /// string when the allocation succeeds. If the request exceeds the
+    /// guest's memory cap, the allocation traps inside the guest and the
+    /// host observes a wasmtime call error. `bytes` is a decimal string
+    /// (parsed inside the guest) because the host only supports string
+    /// and wasm-resource arg kinds today.
+    consume-memory: static func(bytes-decimal: string) -> string;
+
+    /// Burn CPU cycles approximating `millis` ms of wall-clock time on
+    /// modern hardware. Used to drive the host's epoch-deadline cancellation:
+    /// short calls complete; long calls trap when the per-call deadline fires.
+    /// Precision is approximate — this is intentional, the test only cares
+    /// about "fast enough" vs "definitely over the deadline".
+    /// `millis` is a decimal string (see consume-memory for why).
+    spin-millis: static func(millis-decimal: string) -> string;
+
+    /// Return a string of `bytes` length filled with deterministic content
+    /// (ASCII '0' + (i % 10)). Tests the host<->guest payload bridge under
+    /// large payloads and verifies byte-exact fidelity. `bytes` is a
+    /// decimal string (see consume-memory for why).
+    echo-bytes: static func(bytes-decimal: string) -> string;
+
+    /// Return the number of columns currently stored in this instance
+    /// as a decimal string. Pairs with `from-json`/`find-column` to
+    /// detect cross-instance state leak: each importWasm() must produce
+    /// an isolated store. Returns a string (not u32) because the host's
+    /// interpretBare currently supports only string and resource result
+    /// kinds — extending it to numeric primitives is tracked separately.
+    column-count: func() -> string;
   }
 }
 

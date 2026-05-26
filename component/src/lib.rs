@@ -78,4 +78,55 @@ impl bindings::GuestTable for TableImpl {
         };
         serde_json::to_string(&info).map_err(|e| e.to_string())
     }
+
+    fn consume_memory(bytes_decimal: String) -> String {
+        let bytes: u64 = match bytes_decimal.trim().parse() {
+            Ok(n) => n,
+            Err(_) => return format!("bad bytes-decimal: {}", bytes_decimal),
+        };
+        // resize() actually writes the bytes (vs with_capacity which only
+        // reserves), forcing the wasm memory to be committed. If `bytes`
+        // exceeds the store's memory cap, the alloc traps and we never
+        // return here.
+        let mut buf: Vec<u8> = Vec::new();
+        buf.resize(bytes as usize, 0xAB);
+        // Touch a slice so the optimizer cannot drop the allocation.
+        let head: u32 = buf.iter().take(1024).map(|&b| b as u32).sum();
+        format!("consumed {} bytes (head-sum={})", bytes, head)
+    }
+
+    fn spin_millis(millis_decimal: String) -> String {
+        let millis: u64 = match millis_decimal.trim().parse() {
+            Ok(n) => n,
+            Err(_) => return format!("bad millis-decimal: {}", millis_decimal),
+        };
+        // Burn CPU iterations approximating `millis` ms on modern hardware.
+        // ~5M iters/ms is conservative: it keeps the 500ms case well under
+        // the 1-minute deadline while ensuring the 70_000ms case exceeds
+        // it on any CPU we plausibly run on. wall-clock time imports
+        // would force a wasi-clocks dependency we don't want here.
+        const ITERS_PER_MS: u64 = 5_000_000;
+        let iters = millis.saturating_mul(ITERS_PER_MS);
+        let mut acc: u64 = 0;
+        for i in 0..iters {
+            acc = core::hint::black_box(acc.wrapping_add(i));
+        }
+        format!("spun {} iters (acc={})", iters, acc)
+    }
+
+    fn echo_bytes(bytes_decimal: String) -> String {
+        let n: usize = match bytes_decimal.trim().parse() {
+            Ok(n) => n,
+            Err(_) => return format!("bad bytes-decimal: {}", bytes_decimal),
+        };
+        let mut s = String::with_capacity(n);
+        for i in 0..n {
+            s.push((b'0' + ((i % 10) as u8)) as char);
+        }
+        s
+    }
+
+    fn column_count(&self) -> String {
+        self.columns.len().to_string()
+    }
 }
